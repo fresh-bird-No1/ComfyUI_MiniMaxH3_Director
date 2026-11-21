@@ -627,6 +627,10 @@ def build_export_pack(timeline: dict, widgets: dict | None = None, *, dry_run: b
         },
         "output": data.get("output") if isinstance(data.get("output"), dict) else {},
     }
+    if isinstance(data.get("transitions"), list) and data["transitions"]:
+        pack_meta["transitions"] = data["transitions"]
+    if isinstance(data.get("sequence"), list) and data["sequence"]:
+        pack_meta["sequence"] = data["sequence"]
     shared_json = {
         "commonEnabled": bool(global_block.get("commonEnabled") or global_block.get("common_enabled")),
         "commonCollapsed": bool(global_block.get("commonCollapsed") or global_block.get("common_collapsed")),
@@ -923,6 +927,29 @@ def _assemble_timeline(extracted: Path, pack_meta: dict) -> dict:
                 timeline["video"] = dict(rec)
         if video_clips:
             timeline["videoClips"] = video_clips
+    # Adjacent-shot transitions (H5 director packs write them to pack.json and
+    # transitions/NN.json). They are sampled after the shots, using each
+    # neighbour's decoded first/last frame.
+    transitions = pack_meta.get("transitions")
+    if not isinstance(transitions, list) or not transitions:
+        tr_dir = extracted / "transitions"
+        loaded: list[dict] = []
+        if tr_dir.is_dir():
+            for path in sorted(tr_dir.glob("*.json")):
+                if not path.is_file():
+                    continue
+                try:
+                    spec = _read_json(path)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(spec, dict):
+                    loaded.append(spec)
+        transitions = loaded
+    if isinstance(transitions, list) and transitions:
+        timeline["transitions"] = transitions
+    sequence = pack_meta.get("sequence")
+    if isinstance(sequence, list) and sequence:
+        timeline["sequence"] = sequence
     return timeline
 
 

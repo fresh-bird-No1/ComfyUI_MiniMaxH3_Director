@@ -263,6 +263,29 @@ class SegmentPlan:
 
 
 @dataclass
+class TransitionPlan:
+    """A short fl2v clip generated between two finished segments."""
+
+    id: str
+    after_index: int
+    before_index: int
+    duration_sec: float
+    frame_count: int
+    prompt: str
+    technique: str = ""
+    task_key: str = "fl2v"
+
+
+DEFAULT_TRANSITION_SEC = 1.6
+MIN_TRANSITION_FRAMES = 39
+DEFAULT_TRANSITION_PROMPT = (
+    "Smooth cinematic transition connecting the outgoing shot to the incoming shot. "
+    "Keep the same subjects, wardrobe and lighting; the camera movement blends "
+    "naturally from the first frame to the last frame without a cut."
+)
+
+
+@dataclass
 class DirectorPlan:
     frame_rate: float
     total_frames: int
@@ -319,6 +342,8 @@ class DirectorPlan:
     external_groups_witness: dict | None = None
     # Set during execute when export_mode=segments (minimax_seg_export folder).
     segment_mp4_run_dir: str | None = None
+    # Short fl2v clips spliced between adjacent segments (resolved indices).
+    transitions: list[TransitionPlan] = field(default_factory=list)
 
     @property
     def segment_count(self) -> int:
@@ -777,6 +802,143 @@ def count_timeline_segments(timeline_data: str) -> int:
     return len(run_sel) if run_sel is not None else seg_count
 
 
+def _transition_as_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _transition_group_index(value) -> int | None:
+    """``asset_groups/03`` → 2 (0-based segment index)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    match = re.search(r"(\d+)\s*/?$", str(value).strip().replace("\\", "/"))
+    if not match:
+        return None
+    return int(match.group(1)) - 1
+
+
+def _transition_first_index(item: dict, direct_keys, group_keys, shot_keys) -> int | None:
+    for key in direct_keys:
+        idx = _transition_as_int(item.get(key))
+        if idx is not None:
+            return idx
+    for key in group_keys:
+        idx = _transition_group_index(item.get(key))
+        if idx is not None:
+            return idx
+    for key in shot_keys:
+        # Pack shot numbers are 1-based.
+        idx = _transition_as_int(item.get(key))
+        if idx is not None:
+            return idx - 1
+    return None
+
+
+def parse_transitions(
+    timeline: dict | None,
+    segments: list[SegmentPlan],
+    *,
+    fps: float = 24.0,
+) -> list[TransitionPlan]:
+    """Resolve raw ``transitions`` specs against the built segment list.
+
+    Supported keys: ``afterIndex`` / ``afterGroup`` (``asset_groups/NN``) /
+    ``fromShotNo``, plus the matching ``before*`` / ``toShotNo``. Entries must
+    describe adjacent shots; anything else is skipped.
+    """
+    raw = (timeline or {}).get("transitions")
+    if not isinstance(raw, list) or not raw:
+        return []
+    count = len(segments or [])
+    if count < 2:
+        return []
+    fps = float(fps or 24.0)
+
+    resolved: list[TransitionPlan] = []
+    seen: set[tuple[int, int]] = set()
+    for pos, item in enumerate(raw):
+        if not isinstance(item, dict) or item.get("enabled") is False:
+            continue
+        after = _transition_first_index(
+            item,
+            ("afterIndex", "after_index", "fromIndex", "from_index"),
+            ("afterGroup", "after_group", "fromGroup", "from_group"),
+            ("fromShotNo", "from_shot_no"),
+        )
+        if after is None:
+            continue
+        before = _transition_first_index(
+            item,
+            ("beforeIndex", "before_index", "toIndex", "to_index"),
+            ("beforeGroup", "before_group", "toGroup", "to_group"),
+            ("toShotNo", "to_shot_no"),
+        )
+        if before is None:
+            before = after + 1
+        if after < 0 or after >= count - 1:
+            continue
+        if before != after + 1:
+            before = after + 1
+        key = (after, before)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        try:
+            duration = float(
+                item.get("durationSec") or item.get("duration") or DEFAULT_TRANSITION_SEC
+            )
+        except (TypeError, ValueError):
+            duration = DEFAULT_TRANSITION_SEC
+        duration = max(0.1, duration)
+        frame_count = (
+            _transition_as_int(item.get("frameCount") or item.get("frame_count")) or 0
+        )
+        if frame_count <= 0:
+            frame_count = max(MIN_TRANSITION_FRAMES, int(round(duration * fps)))
+
+        resolved.append(
+            TransitionPlan(
+                id=str(item.get("id") or f"tr_{pos + 1:02d}"),
+                after_index=after,
+                before_index=before,
+                duration_sec=duration,
+                frame_count=frame_count,
+                prompt=str(item.get("prompt") or "").strip(),
+                technique=str(item.get("technique") or item.get("method") or "").strip(),
+            )
+        )
+
+    resolved.sort(key=lambda tr: (tr.after_index, tr.before_index))
+    return resolved
+
+
+def build_transition_prompt(tr: TransitionPlan) -> str:
+    body = (tr.prompt or "").strip()
+    technique = (tr.technique or "").strip()
+    if technique and technique not in body:
+        body = f"{technique}\n\n{body}" if body else technique
+    return body or DEFAULT_TRANSITION_PROMPT
+
+
+def attach_transitions(plan: DirectorPlan) -> DirectorPlan:
+    plan.transitions = parse_transitions(
+        getattr(plan, "raw", None) or {},
+        getattr(plan, "segments", None) or [],
+        fps=float(getattr(plan, "frame_rate", 24) or 24),
+    )
+    if plan.transitions:
+        log.info(
+            "MiniMax H3 Director: %d transition clip(s) scheduled.",
+            len(plan.transitions),
+        )
+    return plan
+
+
 def build_director_plan(
     timeline_data: str,
     *,
@@ -1096,6 +1258,10 @@ def plan_summary(plan: DirectorPlan) -> str:
             f"Output: {plan.width}×{plan.height} ({plan.output_mode})",
             f"Global task: {get_task_prompt_spec(plan.global_task_type).label}",
         ]
+        if plan.transitions:
+            lines.append(
+                f"Transitions: {len(plan.transitions)} 条 fl2v 转场（片段生成完后按序插入）"
+            )
         try:
             from .semantic_bridge import semantic_bridge_report_line
 
@@ -1268,6 +1434,10 @@ def plan_summary(plan: DirectorPlan) -> str:
             f"(#{', #'.join(str(i + 1) for i in selected)}; skipped #{', #'.join(map(str, skipped)) or 'none'})"
         )
     lines.append(f"Global task: {get_task_prompt_spec(plan.global_task_type).label}")
+    if plan.transitions:
+        lines.append(
+            f"Transitions: {len(plan.transitions)} 条 fl2v 转场（片段生成完后按序插入）"
+        )
     for seg in plan.segments:
         pin_note = ""
         if plan.continuity_enabled and seg.index > 0:

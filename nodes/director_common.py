@@ -18,7 +18,13 @@ from ..director.audio_export import (
 )
 from ..director.frame_align import pad_or_trim_frames
 from ..director.gen_timeline import is_prompt_batch_timeline, is_video_batch_task_key
-from ..director.plan import build_director_plan, count_all_timeline_segments, count_timeline_segments, plan_summary
+from ..director.plan import (
+    attach_transitions,
+    build_director_plan,
+    count_all_timeline_segments,
+    count_timeline_segments,
+    plan_summary,
+)
 from ..director.segment_mp4_export import released_output_slots
 from ..director.progress import report_director_planning
 from ..lib.image_prep import fit_canvas, fit_video_long_edge
@@ -300,6 +306,7 @@ def prepare_director_plan(
         plan = _attach_refine(plan, refine)
         plan = _attach_face_refine(plan, face_refine)
         plan = _attach_vsr(plan, vsr)
+        plan = attach_transitions(plan)
         log.info(
             "MiniMax H3 Director: external %s groups × %d (task=%s) | %s",
             family,
@@ -330,6 +337,7 @@ def prepare_director_plan(
     plan = _attach_refine(plan, refine)
     plan = _attach_face_refine(plan, face_refine)
     plan = _attach_vsr(plan, vsr)
+    plan = attach_transitions(plan)
     log.info(plan_summary(plan).replace("\n", " | "))
     return plan
 
@@ -463,6 +471,9 @@ def _layout_image_batches(
     # 「保完整」segments are longer than the UI total; cropping here would
     # cut the kept remainder and desync concatenated audio.
     if getattr(plan, "continuity_enabled", False) and getattr(plan, "continuity_keep_tail", True):
+        combined = combined.cpu().float()
+    elif getattr(plan, "transitions", None) and int(combined.shape[0]) > int(plan.total_frames or 0):
+        # Transition clips extend the timeline past the shot sum; do not trim them.
         combined = combined.cpu().float()
     else:
         combined = pad_or_trim_frames(combined, plan.total_frames).cpu().float()

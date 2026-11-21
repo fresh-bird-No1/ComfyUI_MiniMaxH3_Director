@@ -8,6 +8,7 @@ Files (XXXX starts at 0001):
   ``seg_XXXX_pre.mp4`` — first pass (一采), only when Refine ran
   ``seg_XXXX_pN.mp4`` — refine pass N (分段导出且次数>1)
   ``seg_XXXX_facepre.mp4`` — before FaceRefine stitch, only when「输出修脸前」is on
+  ``tr_XXXX_after_seg_XXXX.mp4`` — fl2v transition after that shot's clip
 """
 
 from __future__ import annotations
@@ -193,6 +194,53 @@ def maybe_export_segment_mp4s(
         if face_path:
             paths.append(face_path)
     return paths
+
+
+def transition_mp4_path(run_dir: Path, tr, *, order: int) -> Path:
+    """``tr_0001_after_seg_0001.mp4`` — splice after shot 0001's clip."""
+    return Path(run_dir) / (
+        f"tr_{int(order):04d}_after_seg_{int(getattr(tr, 'after_index', 0)) + 1:04d}.mp4"
+    )
+
+
+def maybe_export_transition_mp4(
+    run_dir: Path | None,
+    plan: DirectorPlan,
+    tr,
+    frames: torch.Tensor,
+    audio_dict: dict[str, Any] | None = None,
+    *,
+    order: int,
+) -> str | None:
+    """Write one fl2v transition clip into ``run_dir``. Never raises."""
+    if run_dir is None or getattr(plan, "export_mode", "all") != "segments":
+        return None
+    if not isinstance(frames, torch.Tensor) or frames.ndim != 4 or int(frames.shape[0]) <= 0:
+        return None
+
+    dest = transition_mp4_path(run_dir, tr, order=order)
+    try:
+        from ..lib.video_export import write_frames_to_mp4
+
+        path = write_frames_to_mp4(
+            dest,
+            frames.detach().cpu().float(),
+            fps=float(getattr(plan, "frame_rate", 24) or 24),
+            audio=audio_dict,
+        )
+        log.info(
+            "MiniMax H3 Director transition %s mp4 saved: %s",
+            getattr(tr, "id", ""),
+            path,
+        )
+        return str(path)
+    except Exception as exc:
+        log.warning(
+            "Transition %s mp4 export failed (generation continues): %s",
+            getattr(tr, "id", ""),
+            exc,
+        )
+        return None
 
 
 def copy_segment_mp4_suffix(

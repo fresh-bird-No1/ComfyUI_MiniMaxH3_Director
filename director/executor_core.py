@@ -9,7 +9,13 @@ from typing import Any
 
 import torch
 
-from ..lib.image_prep import assert_minimax_canvas, fit_canvas, fit_video_long_edge, limit_ref_image_dict
+from ..lib.image_prep import (
+    assert_minimax_canvas,
+    cat_frames_variable_size,
+    fit_canvas,
+    fit_video_long_edge,
+    limit_ref_image_dict,
+)
 from ..lib.task_modes import SUPPORTED_TASK_KEYS
 from ..nodes.conditioning import run_minimax_conditioning
 from .core_sampling import ShiftedModelCache, sample_single_stage
@@ -43,6 +49,9 @@ from .segment_runtime import (
 )
 from .plan import (
     DirectorPlan,
+    TransitionPlan,
+    MIN_TRANSITION_FRAMES,
+    build_transition_prompt,
     plan_summary,
     prepare_segment_clip,
     official_ref_image_size,
@@ -89,6 +98,7 @@ from .segment_mp4_export import (
     copy_segment_mp4_suffix,
     maybe_export_segment_mp4,
     maybe_export_segment_mp4s,
+    maybe_export_transition_mp4,
     mp4_export_kind,
     new_segment_mp4_run_dir,
 )
@@ -494,6 +504,17 @@ def execute_director_plan_core(
     segment_audios: list[dict[str, Any]] = []
     skipped_no_cache: list[int] = []
     reports: list[str] = [plan_summary(plan), "", "Execution path: ComfyUI official MiniMax H3"]
+    if plan.transitions:
+        if plan.export_mode == "segments":
+            reports.append(
+                f"Transitions: {len(plan.transitions)} 条 fl2v 转场 —— 「分段导出」下逐条生成，"
+                "按 tr_XXXX_after_seg_XXXX.mp4 写入同一 mp4 目录（不合并成片）。"
+            )
+        else:
+            reports.append(
+                f"Transitions: {len(plan.transitions)} 条 fl2v 转场 —— "
+                "所有片段生成完后截取上一段尾帧/下一段首帧，逐条生成后按顺序拼接。"
+            )
     if first_pass_sigmas is not None:
         sigma_steps = max(0, len(first_pass_sigmas) - 1)
         reports.append(
@@ -625,6 +646,27 @@ def execute_director_plan_core(
     # replaces older IMAGE slots with 1-frame posters.
     segment_export_lengths: dict[int, int] = {}
     export_segments_mode = plan.export_mode == "segments"
+    # 「分段导出」从不在内存里保留整段像素，转场只留每段首/尾各 1 帧（uint8），
+    # 等所有片段写盘后再用这两帧生成转场并单独写 mp4。
+    transition_edges: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    transition_edge_indices = (
+        {int(tr.after_index) for tr in plan.transitions}
+        | {int(tr.before_index) for tr in plan.transitions}
+    ) if (export_segments_mode and plan.transitions) else set()
+
+    def _remember_transition_edges(idx: int, chunk: torch.Tensor) -> None:
+        if int(idx) not in transition_edge_indices:
+            return
+        if not isinstance(chunk, torch.Tensor) or chunk.ndim != 4 or int(chunk.shape[0]) <= 0:
+            return
+
+        def _to_u8(frame: torch.Tensor) -> torch.Tensor:
+            frame = frame.detach().float().cpu()
+            if float(frame.max()) <= 1.0001:
+                frame = frame.mul(255.0).round().clamp(0, 255)
+            return frame.to(torch.uint8)
+
+        transition_edges[int(idx)] = (_to_u8(chunk[:1]), _to_u8(chunk[-1:]))
 
     def _run_one_segment(
         seg, *, progress_index: int
@@ -1647,6 +1689,7 @@ def execute_director_plan_core(
         completed_pre_face[seg.index] = pre_face_chunk
         completed_refine_passes[seg.index] = pass_clips
         segment_export_lengths[seg.index] = int(chunk.shape[0])
+        _remember_transition_edges(seg.index, chunk)
 
         #「分段导出」: flush mp4 as soon as this segment succeeds (crash-safe).
         # Confirmation hold has no final/second-pass clip yet: save only _pre.
@@ -1788,6 +1831,7 @@ def execute_director_plan_core(
         if cached is not None:
             cached = cached.float()
             completed_outputs[seg.index] = cached
+            _remember_transition_edges(seg.index, cached)
             # images_pre_refine fill prefers the first-pass render (.pre.pt) so
             #「选择运行」re-roll previews merge all-first-pass frames instead of
             # mixing fresh 一采 with cached 二采. Falls back to the final render
@@ -1850,6 +1894,7 @@ def execute_director_plan_core(
         completed_outputs[seg.index] = fill
         completed_pre_refine[seg.index] = fill
         completed_pre_face[seg.index] = fill
+        _remember_transition_edges(seg.index, fill)
         passthrough_indices.append(seg.index)
         reports.append(
             f"Segment {seg.index + 1}/{len(all_segments)}: source passthrough "
@@ -1915,6 +1960,223 @@ def execute_director_plan_core(
             f"{missing_audio} — those slots are silent in the merge. "
             "Re-run them once (or run all) to refresh audio cache."
         )
+
+    def _sample_transition(tr: TransitionPlan, first_frame, last_frame) -> torch.Tensor:
+        """One fl2v pass between two finished segments (no continuity / refine)."""
+        length = minimax_align_frame_count(max(MIN_TRANSITION_FRAMES, int(tr.frame_count or 0)))
+        assert_minimax_canvas(int(plan.width), int(plan.height))
+        positive, negative, latent, _hint = run_minimax_conditioning(
+            clip=clip,
+            vae=vae,
+            audio_vae=audio_vae,
+            prompt=build_transition_prompt(tr),
+            width=int(plan.width),
+            height=int(plan.height),
+            length=length,
+            task_key="fl2v",
+            first_frame=first_frame,
+            last_frame=last_frame,
+            ref_image_size="match",
+        )
+        samples = sample_single_stage(
+            model=model,
+            positive=positive,
+            negative=negative,
+            latent=latent,
+            seed=seed,
+            cfg=cfg,
+            steps=steps,
+            sampler_name=sampler,
+            scheduler=scheduler,
+            shift_video=shift_video,
+            shift_audio=shift_audio,
+            sigmas=first_pass_sigmas,
+            shift_cache=shift_cache,
+        )
+        decoded, _audio = _decode_av_latent(samples, vae, audio_vae, decode_audio=False)
+        frames = decoded[:length].detach().cpu().float()
+        if frames.shape[0] <= 0:
+            return frames
+        # 首帧锁成上一镜尾帧；末尾几帧向下一镜首帧收拢，避免模型没走到位时
+        # 转场末尾与下一镜开头对不上，看起来像被截断。
+        first = first.to(dtype=frames.dtype, device=frames.device)
+        last = last.to(dtype=frames.dtype, device=frames.device)
+        frames[0:1] = first
+        tail = min(frames.shape[0], 6, max(2, frames.shape[0] // 6))
+        alpha = torch.linspace(
+            0.0, 1.0, tail + 1, dtype=frames.dtype, device=frames.device
+        )[1:].view(-1, 1, 1, 1)
+        frames[-tail:] = frames[-tail:] * (1.0 - alpha) + last * alpha
+        frames[-1:] = last
+        return frames
+
+    transition_frames_added = 0
+    if plan.transitions and export_segments_mode and mp4_run_dir is None:
+        reports.append(
+            "Transitions: 分段导出的 mp4 目录不可用，跳过分段转场生成。"
+        )
+    if plan.transitions and export_segments_mode and mp4_run_dir is not None:
+        # Pixels were released per segment; use the 1-frame edges kept during
+        # the loop, generate each transition, and write it as its own mp4.
+        exported_transitions: list[str] = []
+        for order, tr in enumerate(plan.transitions, start=1):
+            after = int(tr.after_index)
+            before = int(tr.before_index)
+            prev_edge = transition_edges.get(after)
+            next_edge = transition_edges.get(before)
+            if prev_edge is None or next_edge is None:
+                reports.append(
+                    f"Transition {tr.id}: skipped — 相邻片段不在本次运行中"
+                    "（「选择运行」或缺少缓存），未写入转场 mp4。"
+                )
+                continue
+            t_tr = time.perf_counter()
+            try:
+                report_director_progress(
+                    progress_node_id,
+                    segment_index=seg_total,
+                    segment_total=max(1, seg_total),
+                    phase="sample",
+                    phase_value=0,
+                    phase_max=1,
+                    frames_label=f"转场 {tr.id}",
+                    task_key="fl2v",
+                )
+                first = fit_canvas(
+                    prev_edge[1].to(torch.float32) / 255.0,
+                    int(plan.width),
+                    int(plan.height),
+                )
+                last = fit_canvas(
+                    next_edge[0].to(torch.float32) / 255.0,
+                    int(plan.width),
+                    int(plan.height),
+                )
+                frames = _sample_transition(tr, first, last)
+                # Transition clips are silent: neighbour audio would either
+                # duplicate or drift at the seam.
+                path = maybe_export_transition_mp4(
+                    mp4_run_dir,
+                    plan,
+                    tr,
+                    frames,
+                    None,
+                    order=order,
+                )
+            except Exception as exc:
+                log.warning(
+                    "Director transition %s failed (%s: %s); no transition mp4.",
+                    tr.id,
+                    type(exc).__name__,
+                    exc,
+                )
+                reports.append(
+                    f"Transition {tr.id}: 生成失败（{type(exc).__name__}: {exc}），"
+                    "未写入转场 mp4。"
+                )
+                continue
+            if path:
+                exported_transitions.append(path)
+                reports.append(
+                    f"Transition {tr.id}: {frames.shape[0]}f mp4 saved → {path} "
+                    f"({time.perf_counter() - t_tr:.1f}s"
+                    + (f", {tr.technique}" if tr.technique else "")
+                    + ")"
+                )
+            else:
+                reports.append(
+                    f"Transition {tr.id}: mp4 写入失败（见日志），转场未输出。"
+                )
+        if exported_transitions:
+            reports.append(
+                f"Transitions exported: {len(exported_transitions)} mp4 in {mp4_run_dir}"
+            )
+
+    if plan.transitions and not export_segments_mode:
+        # Pack transitions reference timeline card indices; external-group plans
+        # expose those as ui_index while index is the compact run order.
+        index_pos: dict[int, int] = {}
+        for pos, seg in enumerate(export_segments):
+            for key in {int(seg.index), int(getattr(seg, "timeline_index", seg.index))}:
+                index_pos.setdefault(key, pos)
+        by_after: dict[int, list[TransitionPlan]] = {}
+        for tr in plan.transitions:
+            by_after.setdefault(int(tr.after_index), []).append(tr)
+
+        spliced_chunks: list[torch.Tensor] = []
+        spliced_audios: list[dict[str, Any]] = []
+        used_transitions: set[int] = set()
+        for pos, seg in enumerate(export_segments):
+            spliced_chunks.append(export_chunks[pos])
+            spliced_audios.append(export_audios[pos])
+            seg_keys = sorted({int(seg.index), int(getattr(seg, "timeline_index", seg.index))})
+            pending = [
+                tr
+                for key in seg_keys
+                for tr in by_after.get(key, [])
+                if id(tr) not in used_transitions
+            ]
+            for tr in pending:
+                used_transitions.add(id(tr))
+                next_pos = index_pos.get(int(tr.before_index))
+                if next_pos != pos + 1:
+                    reports.append(
+                        f"Transition {tr.id}: skipped — 相邻片段不在本次运行中"
+                        "（「选择运行」或缺少缓存）。"
+                    )
+                    continue
+                t_tr = time.perf_counter()
+                try:
+                    report_director_progress(
+                        progress_node_id,
+                        segment_index=seg_total,
+                        segment_total=max(1, seg_total),
+                        phase="sample",
+                        phase_value=0,
+                        phase_max=1,
+                        frames_label=f"转场 {tr.id}",
+                        task_key="fl2v",
+                    )
+                    first = fit_canvas(
+                        export_chunks[pos][-1:].detach().cpu().float(),
+                        int(plan.width),
+                        int(plan.height),
+                    )
+                    last = fit_canvas(
+                        export_chunks[next_pos][:1].detach().cpu().float(),
+                        int(plan.width),
+                        int(plan.height),
+                    )
+                    frames = _sample_transition(tr, first, last)
+                except Exception as exc:
+                    log.warning(
+                        "Director transition %s failed (%s: %s); hard cut kept.",
+                        tr.id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    reports.append(
+                        f"Transition {tr.id}: 生成失败（{type(exc).__name__}: {exc}），保留硬切。"
+                    )
+                    continue
+                spliced_chunks.append(frames)
+                # Silent transition: crossfading neighbour audio duplicated the
+                # seam audio, so keep the bridge picture-only.
+                spliced_audios.append(empty_audio_dict())
+                transition_frames_added += int(frames.shape[0])
+                reports.append(
+                    f"Transition {tr.id}: {frames.shape[0]}f "
+                    f"({time.perf_counter() - t_tr:.1f}s)"
+                    + (f" — {tr.technique}" if tr.technique else "")
+                )
+        if transition_frames_added:
+            export_chunks = spliced_chunks
+            export_audios = spliced_audios
+            reports.append(
+                f"Transitions spliced: +{transition_frames_added} frame(s) "
+                f"({len(plan.transitions)} between shots)."
+            )
+
     export_frame_counts = [int(c.shape[0]) for c in export_chunks]
     # segment_outputs path (分段导出 / image batch): keep run-order audios.
     if plan.export_mode == "all" and output_chunks:
@@ -1955,7 +2217,11 @@ def execute_director_plan_core(
             "and continuity pin (no full-timeline concat)."
         )
     else:
-        combined = concat_continuous_chunks(export_chunks, export_segments, plan)
+        if transition_frames_added:
+            # Transitions already bridge every seam; skip the continuity seam pass.
+            combined = cat_frames_variable_size(export_chunks)
+        else:
+            combined = concat_continuous_chunks(export_chunks, export_segments, plan)
         pre_source = export_pre_chunks if export_pre_chunks else segment_pre_refine
         if not pre_source:
             pre_source = list(segment_outputs)
